@@ -211,16 +211,23 @@ pub fn udp_stun_reachable(addr: SocketAddr) -> bool {
             return false;
         }
         let mut buf = [0u8; 1024];
-        match udp.recv_from(&mut buf) {
-            Ok((len, from)) => {
-                if from == addr
-                    && len >= 20
-                    && recv_stun_response(&buf[..len]).is_some()
-                {
-                    return true;
+        loop {
+            match udp.recv_from(&mut buf) {
+                Ok((len, from)) if from == addr => {
+                    if len >= 20 && recv_stun_response(&buf[..len]).is_some() {
+                        return true;
+                    }
+                    // 同地址返回了非STUN/非本事务响应，不能作为stun服务器
+                    return false;
                 }
+                Ok(_) => {
+                    // 忽略其他来源的包，继续在本次超时内等待目标响应
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                }
+                Err(_) => break,
             }
-            Err(_) => {}
         }
         if Instant::now() >= deadline {
             return false;

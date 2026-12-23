@@ -89,5 +89,7 @@ fn addr_request0(
             log::warn!("发送服务端地址探测失败:{:?}", e);
         }
     }
+    // 前缀STUN地址连续探测不通时再按退避策略重新解析
+    nat_test.refresh_prefix_stun_if_needed(context.default_interface());
     Ok(())
 }

@@ -440,18 +440,73 @@ pub fn txt_dns(
     name_server: String,
     default_interface: &LocalInterface,
 ) -> anyhow::Result<Vec<SocketAddr>> {
-    let name_server: SocketAddr = name_server.parse()?;
-    let udp = bind_udp(name_server, default_interface)?;
+    let name_server_addr: SocketAddr = name_server.parse()?;
+    let udp = bind_udp(name_server_addr, default_interface)?;
     let mut buf = [0; 65536];
-    let message = query(&udp, domain, name_server, QueryType::TXT, &mut buf)?;
+    let message = query(&udp, domain, name_server_addr, QueryType::TXT, &mut buf)?;
     let mut rs = Vec::new();
     for record in message.answers {
         if let RData::TXT(txt) = record.data {
+            // DNS TXT同一记录可能由多个字符串块拼接组成，并且一条记录内可能用空格分隔多个地址
+            let mut text = String::new();
             for x in txt.iter() {
-                let txt = std::str::from_utf8(x).context("record type txt is not string")?;
-                let addr =
-                    SocketAddr::from_str(txt).context("record type txt is not SocketAddr")?;
-                rs.push(addr);
+                match std::str::from_utf8(x) {
+                    Ok(part) => text.push_str(part),
+                    Err(e) => log::warn!("txt记录包含非UTF8内容: {:?}", e),
+                }
+            }
+            for token in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+                let token = token.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                if let Ok(addr) = SocketAddr::from_str(token) {
+                    if addr.port() != 0 && !addr.ip().is_unspecified() && !rs.contains(&addr) {
+                        rs.push(addr);
+                    }
+                    continue;
+                }
+                if let Ok(ip) = Ipv4Addr::from_str(token) {
+                    let addr = SocketAddr::new(ip.into(), 3478);
+                    if !rs.contains(&addr) {
+                        rs.push(addr);
+                    }
+                    continue;
+                }
+                if token.matches(':').count() > 1 {
+                    log::warn!("忽略不支持的txt stun地址: {}", token);
+                    continue;
+                }
+                let (host, port) = match token.rsplit_once(':') {
+                    Some((host, port)) if !host.is_empty() => match port.parse::<u16>() {
+                        Ok(port) if port != 0 => (host, port),
+                        _ => {
+                            log::warn!("txt stun地址端口无效: {}", token);
+                            continue;
+                        }
+                    },
+                    _ => (token, 3478),
+                };
+                if Ipv4Addr::from_str(host).is_ok() {
+                    let addr = SocketAddr::new(Ipv4Addr::from_str(host).unwrap().into(), port);
+                    if !rs.contains(&addr) {
+                        rs.push(addr);
+                    }
+                    continue;
+                }
+                match a_dns(host.to_string(), name_server.clone(), default_interface) {
+                    Ok(ips) => {
+                        for ip in ips {
+                            let addr = SocketAddr::new(ip.into(), port);
+                            if !rs.contains(&addr) {
+                                rs.push(addr);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("txt stun域名解析失败 {}: {:?}", token, e);
+                    }
+                }
             }
         }
     }

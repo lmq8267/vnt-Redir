@@ -100,16 +100,22 @@ impl Config {
         disable_relay: bool,
         hook: Option<String>,
     ) -> anyhow::Result<Self> {
-        for x in stun_server.iter_mut() {
-            if !x.contains(":") {
-                x.push_str(":3478");
-            }
-        }
         for x in name_servers.iter_mut() {
             if Ipv6Addr::from_str(x).is_ok() {
                 x.push_str(":53");
             } else if !x.contains(":") {
                 x.push_str(":53");
+            }
+        }
+        for x in stun_server.iter_mut() {
+            let lower = x.to_lowercase();
+            // txt:/http:/https: 前缀保留到NatTest运行时解析并支持不通时刷新
+            if lower.starts_with("txt:") || lower.starts_with("http:") || lower.starts_with("https:")
+            {
+                continue;
+            }
+            if !x.contains(":") {
+                x.push_str(":3478");
             }
         }
         if token.is_empty() || token.len() > 128 {

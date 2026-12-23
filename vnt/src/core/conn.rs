@@ -215,6 +215,8 @@ impl VntInner {
             config.local_ipv4.is_none(),
             config.punch_model,
             server_stun_addr,
+            config.name_servers.clone(),
+            context.default_interface().clone(),
         );
         // 定时器
         let scheduler = Scheduler::new(stop_manager.clone())?;
