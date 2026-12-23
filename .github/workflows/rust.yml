@@ -67,10 +67,11 @@ jobs:
             OS: ubuntu-latest
             FEATURES: ring-cipher,wss
           - TARGET: x86_64-apple-darwin # tested on a mac, is not properly signed so there are security warnings
-            OS: macos-latest
+            # macos-latest已指向arm64，使用Intel runner避免arm64队列等待
+            OS: macos-15-intel
             FEATURES: ring-cipher,wss
           - TARGET: aarch64-apple-darwin # tested on a mac, is not properly signed so there are security warnings
-            OS: macos-latest
+            OS: macos-15-intel
             FEATURES: ring-cipher,wss
           - TARGET: i686-pc-windows-msvc # tested on a windows machine
             OS: windows-2022

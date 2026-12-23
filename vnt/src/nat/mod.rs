@@ -2,6 +2,7 @@ use anyhow::{anyhow, Context};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -137,9 +138,53 @@ pub const fn is_ipv6_global(ipv6addr: &Ipv6Addr) -> bool {
         || (ipv6addr.segments()[0] & 0xffc0) == 0xfe80) //ipv6addr.is_unicast_link_local())
 }
 
+fn list_contains_stun_addr(list: &[String], addr: SocketAddr) -> bool {
+    let target = addr.to_string();
+    list.iter().any(|server| {
+        if server == &target {
+            return true;
+        }
+        // -e可能配置域名，-s解析得到IP，需要按实际解析地址比较避免重复
+        server
+            .to_socket_addrs()
+            .map_or(false, |mut addrs| addrs.any(|x| x == addr))
+    })
+}
+
+const PREFIX_STUN_FAIL_THRESHOLD: u32 = 3;
+const PREFIX_STUN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
+const PREFIX_STUN_INITIAL_BACKOFF_SECS: u64 = 30;
+const PREFIX_STUN_MAX_BACKOFF_SECS: u64 = 600;
+
+struct PrefixStunEntry {
+    source: String,
+    addrs: Vec<String>,
+    fail_count: u32,
+    pending_attempts: Vec<Instant>,
+    backoff_secs: u64,
+    next_refresh_at: Instant,
+}
+
+impl PrefixStunEntry {
+    fn new(source: String) -> Self {
+        Self {
+            source,
+            addrs: Vec::new(),
+            fail_count: 0,
+            pending_attempts: Vec::new(),
+            backoff_secs: PREFIX_STUN_INITIAL_BACKOFF_SECS,
+            next_refresh_at: Instant::now(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct NatTest {
     stun_server: Vec<String>,
+    /// txt:/http:/https: 前缀的原始配置和当前解析结果，仅在这些地址连续不通时才重新解析
+    prefix_stun: Arc<Mutex<Vec<PrefixStunEntry>>>,
+    name_servers: Vec<String>,
+    stun_refreshing: Arc<AtomicBool>,
     /// 由-s解析出的最终服务地址动态追加的stun服务器，随地址变化更新或移除
     /// 第二项表示是否需要真正追加到stun列表(-e已配置相同地址时为false，避免重复)
     dynamic_stun_server: Arc<Mutex<Option<(String, bool)>>>,
@@ -165,7 +210,22 @@ impl NatTest {
         update_local_ipv4: bool,
         punch_model: PunchModel,
         server_address: Option<SocketAddr>,
+        name_servers: Vec<String>,
+        default_interface: LocalInterface,
     ) -> NatTest {
+        let mut base_stun_server = Vec::new();
+        let mut prefix_entries = Vec::new();
+        for server in stun_server {
+            let lower = server.to_lowercase();
+            if lower.starts_with("txt:")
+                || lower.starts_with("http:")
+                || lower.starts_with("https:")
+            {
+                prefix_entries.push(PrefixStunEntry::new(server));
+            } else if !base_stun_server.contains(&server) {
+                base_stun_server.push(server);
+            }
+        }
         let ports = vec![0; udp_ports.len()];
         let nat_info = NatInfo::new(
             Vec::new(),
@@ -190,7 +250,10 @@ impl NatTest {
         upnp.add_tcp_port(tcp_port);
         let instant = Instant::now();
         let nat_test = NatTest {
-            stun_server,
+            stun_server: base_stun_server,
+            prefix_stun: Arc::new(Mutex::new(prefix_entries)),
+            name_servers,
+            stun_refreshing: Arc::new(AtomicBool::new(false)),
             dynamic_stun_server: Arc::new(Mutex::new(None)),
             unreachable_stun_server: Arc::new(Mutex::new(None)),
             info,
@@ -205,8 +268,240 @@ impl NatTest {
             upnp,
             update_local_ipv4,
         };
+        nat_test.resolve_prefix_stun_initial(&default_interface);
         nat_test.update_server_stun(server_address);
         nat_test
+    }
+    fn resolve_prefix_source(
+        &self,
+        index: usize,
+        default_interface: &LocalInterface,
+    ) -> anyhow::Result<Vec<String>> {
+        let source = {
+            let states = self.prefix_stun.lock();
+            states
+                .get(index)
+                .map(|entry| entry.source.clone())
+                .ok_or_else(|| anyhow!("stun服务器索引错误: {}", index))?
+        };
+        let addrs = crate::util::dns_query_all(
+            &source,
+            self.name_servers.clone(),
+            default_interface,
+        )?;
+        let mut result = Vec::new();
+        for addr in addrs {
+            if !addr.is_ipv4() {
+                continue;
+            }
+            let server = addr.to_string();
+            if !result.contains(&server) {
+                result.push(server);
+            }
+        }
+        if result.is_empty() {
+            Err(anyhow!("没有可用的IPv4地址"))
+        } else {
+            Ok(result)
+        }
+    }
+    fn resolve_prefix_stun_initial(&self, default_interface: &LocalInterface) {
+        let len = self.prefix_stun.lock().len();
+        for index in 0..len {
+            let now = Instant::now();
+            match self.resolve_prefix_source(index, default_interface) {
+                Ok(addrs) => {
+                    let mut states = self.prefix_stun.lock();
+                    if let Some(entry) = states.get_mut(index) {
+                        log::info!("stun服务器 {} 解析结果: {:?}", entry.source, addrs);
+                        entry.addrs = addrs;
+                        entry.fail_count = 0;
+                        entry.pending_attempts.clear();
+                        entry.backoff_secs = PREFIX_STUN_INITIAL_BACKOFF_SECS;
+                        entry.next_refresh_at =
+                            now + Duration::from_secs(PREFIX_STUN_INITIAL_BACKOFF_SECS);
+                    }
+                }
+                Err(e) => {
+                    let mut states = self.prefix_stun.lock();
+                    if let Some(entry) = states.get_mut(index) {
+                        log::warn!("stun服务器解析失败 {}: {:?}", entry.source, e);
+                        entry.fail_count = PREFIX_STUN_FAIL_THRESHOLD;
+                        entry.backoff_secs = PREFIX_STUN_INITIAL_BACKOFF_SECS;
+                        // 启动解析失败时允许首次探测周期触发一次异步重试，之后按退避刷新
+                        entry.next_refresh_at = now;
+                    }
+                }
+            }
+        }
+    }
+    fn do_refresh_prefix_stun(&self, index: usize, default_interface: &LocalInterface) {
+        let now = Instant::now();
+        let result = self.resolve_prefix_source(index, default_interface);
+        let mut states = self.prefix_stun.lock();
+        if let Some(entry) = states.get_mut(index) {
+            match result {
+                Ok(addrs) => {
+                    if addrs == entry.addrs {
+                        entry.fail_count =
+                            entry.fail_count.max(PREFIX_STUN_FAIL_THRESHOLD);
+                        entry.backoff_secs = entry
+                            .backoff_secs
+                            .saturating_mul(2)
+                            .clamp(PREFIX_STUN_INITIAL_BACKOFF_SECS, PREFIX_STUN_MAX_BACKOFF_SECS);
+                        entry.next_refresh_at = now + Duration::from_secs(entry.backoff_secs);
+                        entry.pending_attempts.clear();
+                        log::warn!(
+                            "刷新stun服务器 {} 地址未变化({})，{}秒后再试",
+                            entry.source,
+                            addrs.join(","),
+                            entry.backoff_secs
+                        );
+                    } else {
+                        log::info!(
+                            "刷新stun服务器 {} 成功: {:?} -> {:?}",
+                            entry.source,
+                            entry.addrs,
+                            addrs
+                        );
+                        entry.addrs = addrs;
+                        entry.fail_count = 0;
+                        entry.backoff_secs = PREFIX_STUN_INITIAL_BACKOFF_SECS;
+                        entry.pending_attempts.clear();
+                        entry.next_refresh_at =
+                            now + Duration::from_secs(PREFIX_STUN_INITIAL_BACKOFF_SECS);
+                    }
+                }
+                Err(e) => {
+                    entry.fail_count = entry.fail_count.max(PREFIX_STUN_FAIL_THRESHOLD);
+                    entry.backoff_secs = entry
+                        .backoff_secs
+                        .saturating_mul(2)
+                        .clamp(PREFIX_STUN_INITIAL_BACKOFF_SECS, PREFIX_STUN_MAX_BACKOFF_SECS);
+                    entry.next_refresh_at = now + Duration::from_secs(entry.backoff_secs);
+                    entry.pending_attempts.clear();
+                    log::warn!(
+                        "刷新stun服务器 {} 失败: {:?}，{}秒后再试",
+                        entry.source,
+                        e,
+                        entry.backoff_secs
+                    );
+                }
+            }
+        }
+        drop(states);
+        self.stun_refreshing.store(false, Ordering::Release);
+    }
+    /// 仅在某个前缀STUN条目连续不通且冷却时间到时，异步重新解析该条目
+    pub fn refresh_prefix_stun_if_needed(&self, default_interface: &LocalInterface) {
+        let now = Instant::now();
+        let mut index = None;
+        {
+            let states = self.prefix_stun.lock();
+            for (i, entry) in states.iter().enumerate() {
+                if entry.fail_count >= PREFIX_STUN_FAIL_THRESHOLD
+                    && now >= entry.next_refresh_at
+                {
+                    index = Some(i);
+                    break;
+                }
+            }
+        }
+        let index = match index {
+            Some(index) => index,
+            None => return,
+        };
+        if self
+            .stun_refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        {
+            let mut states = self.prefix_stun.lock();
+            if let Some(entry) = states.get_mut(index) {
+                if entry.fail_count < PREFIX_STUN_FAIL_THRESHOLD
+                    || now < entry.next_refresh_at
+                {
+                    self.stun_refreshing.store(false, Ordering::Release);
+                    return;
+                }
+                entry.next_refresh_at = now + Duration::from_secs(entry.backoff_secs);
+            } else {
+                self.stun_refreshing.store(false, Ordering::Release);
+                return;
+            }
+        }
+        let nat_test = self.clone();
+        let interface = default_interface.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("refreshStun".into())
+            .spawn(move || {
+                nat_test.do_refresh_prefix_stun(index, &interface);
+            })
+        {
+            self.stun_refreshing.store(false, Ordering::Release);
+            log::warn!("启动stun刷新线程失败: {:?}", e);
+        }
+    }
+    fn record_stun_timeouts(&self) {
+        let now = Instant::now();
+        let mut states = self.prefix_stun.lock();
+        for entry in states.iter_mut() {
+            if entry.pending_attempts.is_empty() {
+                continue;
+            }
+            let mut remaining = Vec::with_capacity(entry.pending_attempts.len());
+            let mut failed = 0u32;
+            for attempt in entry.pending_attempts.drain(..) {
+                if now.duration_since(attempt) >= PREFIX_STUN_RESPONSE_TIMEOUT {
+                    failed += 1;
+                } else {
+                    remaining.push(attempt);
+                }
+            }
+            entry.pending_attempts = remaining;
+            if failed > 0 {
+                entry.fail_count = entry.fail_count.saturating_add(failed);
+            }
+        }
+    }
+    fn record_stun_attempt(&self, server: &str) {
+        let now = Instant::now();
+        let mut states = self.prefix_stun.lock();
+        for entry in states.iter_mut() {
+            if entry.addrs.iter().any(|addr| addr == server) {
+                if entry.pending_attempts.len() >= 8 {
+                    entry.pending_attempts.remove(0);
+                }
+                entry.pending_attempts.push(now);
+                break;
+            }
+        }
+    }
+    fn record_stun_response(&self, source_addr: SocketAddr) {
+        let now = Instant::now();
+        let mut states = self.prefix_stun.lock();
+        for entry in states.iter_mut() {
+            let matched = entry.addrs.iter().any(|server| {
+                server.parse::<SocketAddr>().map_or(false, |addr| {
+                    addr == source_addr
+                        || (addr.ip() == source_addr.ip() && addr.port() == source_addr.port())
+                })
+            });
+            if matched {
+                if entry.fail_count > 0 {
+                    log::info!("stun服务器 {} 恢复正常", entry.source);
+                }
+                entry.pending_attempts.clear();
+                entry.fail_count = 0;
+                entry.backoff_secs = PREFIX_STUN_INITIAL_BACKOFF_SECS;
+                entry.next_refresh_at =
+                    now + Duration::from_secs(PREFIX_STUN_INITIAL_BACKOFF_SECS);
+                break;
+            }
+        }
     }
     /// 更新-s解析得到的最终服务地址对应的stun服务器。
     /// 每次地址解析后都先判断UDP/STUN是否可通，可通才追加到stun列表末尾，不通则移除之前追加的地址。
@@ -218,8 +513,19 @@ impl NatTest {
                     Some(addr)
                 } else {
                     // 本地回环、局域网、保留地址以及非公网IPv4都不作为stun服务器追加
-                    log::info!("服务端地址为本地或局域网地址，不追加stun: {}", addr);
-                    self.unreachable_stun_server.lock().take();
+                    let server = addr.to_string();
+                    let first_warn = {
+                        let mut warned = self.unreachable_stun_server.lock();
+                        if warned.as_deref() == Some(server.as_str()) {
+                            false
+                        } else {
+                            *warned = Some(server);
+                            true
+                        }
+                    };
+                    if first_warn {
+                        log::info!("服务端地址为本地或局域网地址，不追加stun: {}", addr);
+                    }
                     let mut guard = self.dynamic_stun_server.lock();
                     if let Some((old, _)) = guard.take() {
                         log::info!("移除之前追加的stun地址: {}", old);
@@ -276,22 +582,40 @@ impl NatTest {
         }
     }
     fn base_contains_stun_addr(&self, addr: SocketAddr) -> bool {
-        let target = addr.to_string();
-        self.stun_server.iter().any(|server| {
-            if server == &target {
-                return true;
-            }
-            // -e可能配置域名，-s解析得到IP，需要按实际解析地址比较避免重复
-            server
-                .to_socket_addrs()
-                .map_or(false, |mut addrs| addrs.any(|x| x == addr))
-        })
+        if list_contains_stun_addr(&self.stun_server, addr) {
+            return true;
+        }
+        let states = self.prefix_stun.lock();
+        states
+            .iter()
+            .any(|entry| list_contains_stun_addr(&entry.addrs, addr))
     }
     fn effective_stun_servers(&self) -> Vec<String> {
         let mut list = self.stun_server.clone();
+        {
+            let states = self.prefix_stun.lock();
+            for entry in states.iter() {
+                for addr in &entry.addrs {
+                    if !list.contains(addr) {
+                        list.push(addr.clone());
+                    }
+                }
+            }
+        }
         if let Some((dynamic, append)) = self.dynamic_stun_server.lock().clone() {
-            if append && !list.contains(&dynamic) {
-                list.push(dynamic);
+            if !list.contains(&dynamic) {
+                let allow = if append {
+                    true
+                } else {
+                    // 原来因重复未追加，前缀地址刷新变化后需要重新判断是否可追加
+                    !dynamic
+                        .parse::<SocketAddr>()
+                        .ok()
+                        .map_or(false, |addr| list_contains_stun_addr(&list, addr))
+                };
+                if allow {
+                    list.push(dynamic);
+                }
             }
         }
         list
@@ -383,16 +707,34 @@ impl NatTest {
         ipv6: Option<Ipv6Addr>,
         default_interface: &LocalInterface,
     ) -> anyhow::Result<NatInfo> {
+        self.refresh_prefix_stun_if_needed(default_interface);
         let mut stun_server = self.stun_server.clone();
         if stun_server.len() > 5 {
             stun_server.shuffle(&mut rand::thread_rng());
             stun_server.truncate(5);
             log::info!("stun_server truncate {:?}", stun_server);
         }
-        // 动态追加的服务地址固定在末尾，避免被随机截断丢弃
-        if let Some((dynamic, append)) = self.dynamic_stun_server.lock().clone() {
-            if append && !stun_server.contains(&dynamic) {
-                stun_server.push(dynamic);
+        {
+            let states = self.prefix_stun.lock();
+            for entry in states.iter() {
+                for addr in &entry.addrs {
+                    if !stun_server.contains(addr) {
+                        stun_server.push(addr.clone());
+                    }
+                }
+            }
+        }
+        // 动态追加的服务地址固定在末尾，避免被随机截断丢弃；
+        // 即使与-e配置为同地址，若原条目被截断也要补回到列表
+        if let Some((dynamic, _)) = self.dynamic_stun_server.lock().clone() {
+            if !stun_server.contains(&dynamic) {
+                let duplicate = dynamic
+                    .parse::<SocketAddr>()
+                    .ok()
+                    .map_or(false, |addr| list_contains_stun_addr(&stun_server, addr));
+                if !duplicate {
+                    stun_server.push(dynamic);
+                }
             }
         }
         let stun_result = stun::stun_test_nat(stun_server, default_interface);
@@ -419,6 +761,7 @@ impl NatTest {
         }
     }
     pub fn send_data(&self) -> anyhow::Result<(Vec<u8>, SocketAddr)> {
+        self.record_stun_timeouts();
         let stun_servers = self.effective_stun_servers();
         let len = stun_servers.len();
         if len == 0 {
@@ -435,6 +778,7 @@ impl NatTest {
             // 主socket的STUN探测通过IPv4通道发出，必须过滤IPv4地址，避免DNS优先返回IPv6导致发送失败
             .find(|addr| addr.is_ipv4())
             .with_context(|| format!("stun error {:?}, no ipv4 address", stun_server))?;
+        self.record_stun_attempt(stun_server);
         Ok((stun::send_stun_request(), addr))
     }
     pub fn recv_data(
@@ -488,6 +832,7 @@ impl NatTest {
                 }
             }
             if !check_fail {
+                self.record_stun_response(source_addr);
                 if is_ipv4_global(addr.ip()) {
                     if self.update_addr(index, *addr.ip(), addr.port()) {
                         log::info!("回应地址{:?},来源stun {:?}", addr, source_addr)
