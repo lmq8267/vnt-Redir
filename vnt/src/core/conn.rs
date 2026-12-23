@@ -197,6 +197,14 @@ impl VntInner {
         let udp_ports = context.main_local_udp_port()?;
         let tcp_port = tcp_listener.local_addr()?.port();
         //nat检测工具
+        // ws/wss无法走UDP，不能把服务地址追加为stun服务器
+        let server_stun_addr = if config.protocol.is_transport()
+            && !config.server_address.ip().is_unspecified()
+        {
+            Some(config.server_address)
+        } else {
+            None
+        };
         let nat_test = NatTest::new(
             context.channel_num(),
             config.stun_server.clone(),
@@ -206,6 +214,7 @@ impl VntInner {
             tcp_port,
             config.local_ipv4.is_none(),
             config.punch_model,
+            server_stun_addr,
         );
         // 定时器
         let scheduler = Scheduler::new(stop_manager.clone())?;
@@ -297,6 +306,7 @@ impl VntInner {
             callback.clone(),
             0,
             handshake,
+            nat_test.clone(),
         );
         {
             let context = context.clone();

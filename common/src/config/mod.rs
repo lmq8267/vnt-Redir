@@ -1,8 +1,11 @@
-pub const PUB_STUN: [&'static str; 4] = [
+pub const PUB_STUN: [&'static str; 7] = [
     "stun.miwifi.com",
     "stun.chat.bilibili.com",
     "stun.hitv.com",
     "stun.cdnbye.com",
+    "turn.cloudflare.com:53",
+    "stun.cloudflare.com:53",
+    "turn.cloud-rtc.com:80",
 ];
 #[cfg(feature = "file_config")]
 mod file_config;

@@ -13,6 +13,7 @@ use crate::channel::{ConnectProtocol, RouteKey};
 use crate::handle::callback::{ConnectInfo, ErrorType};
 use crate::handle::handshaker::Handshake;
 use crate::handle::{BaseConfigInfo, ConnectStatus, CurrentDeviceInfo};
+use crate::nat::NatTest;
 use crate::util::{address_choose, dns_query_all, run_hook, HookInfo, Scheduler};
 use crate::{ErrorInfo, VntCallback};
 
@@ -57,6 +58,7 @@ pub fn idle_gateway<Call: VntCallback>(
     call: Call,
     mut connect_count: usize,
     handshake: Handshake,
+    nat_test: NatTest,
 ) {
     idle_gateway0(
         &context,
@@ -67,6 +69,7 @@ pub fn idle_gateway<Call: VntCallback>(
         &call,
         &mut connect_count,
         &handshake,
+        &nat_test,
     );
     let rs = scheduler.timeout(Duration::from_secs(8), move |s| {
         idle_gateway(
@@ -79,6 +82,7 @@ pub fn idle_gateway<Call: VntCallback>(
             call,
             connect_count,
             handshake,
+            nat_test,
         )
     });
     if !rs {
@@ -95,6 +99,7 @@ fn idle_gateway0<Call: VntCallback>(
     call: &Call,
     connect_count: &mut usize,
     handshake: &Handshake,
+    nat_test: &NatTest,
 ) {
     if let Err(e) = check_gateway_channel(
         context,
@@ -105,6 +110,7 @@ fn idle_gateway0<Call: VntCallback>(
         call,
         connect_count,
         handshake,
+        nat_test,
     ) {
         let cur = current_device.load();
         call.error(ErrorInfo::new_msg(
@@ -124,9 +130,15 @@ fn idle_route0<Call: VntCallback>(
     let cur = current_device.load();
     match idle.next_idle() {
         IdleType::Timeout(ip, route) => {
-            log::info!("route Timeout {:?},{:?}", ip, route);
+            let is_gateway = cur.is_gateway(&ip);
+            if is_gateway {
+                log::info!("route Timeout {:?},{:?}", ip, route);
+            } else {
+                // 普通对端的候选/中继路由过期很常见，降为debug避免刷屏
+                log::debug!("route Timeout {:?},{:?}", ip, route);
+            }
             context.remove_route(&ip, route.route_key());
-            if cur.is_gateway(&ip) {
+            if is_gateway {
                 //网关路由过期，则需要改变状态
                 crate::handle::change_status(current_device, ConnectStatus::Connecting);
                 run_state_hook(
@@ -159,6 +171,7 @@ fn check_gateway_channel<Call: VntCallback>(
     call: &Call,
     count: &mut usize,
     handshake: &Handshake,
+    nat_test: &NatTest,
 ) -> io::Result<()> {
     let mut current_device = current_device_info.load();
     if current_device.status.offline() {
@@ -167,8 +180,12 @@ fn check_gateway_channel<Call: VntCallback>(
         let mut dns_ok = true;
         if connect_protocol.is_transport() {
             // 传输层的协议需要探测服务器地址
-            let (next_device, resolved) =
-                domain_request0(current_device_info, config, context.default_interface());
+            let (next_device, resolved) = domain_request0(
+                current_device_info,
+                config,
+                context.default_interface(),
+                nat_test,
+            );
             current_device = next_device;
             dns_ok = resolved;
         }
@@ -407,6 +424,7 @@ pub fn domain_request0(
     current_device: &AtomicCell<CurrentDeviceInfo>,
     config: &BaseConfigInfo,
     default_interface: &LocalInterface,
+    nat_test: &NatTest,
 ) -> (CurrentDeviceInfo, bool) {
     let mut current_dev = current_device.load();
     let mut dns_ok = false;
@@ -428,6 +446,8 @@ pub fn domain_request0(
 
             match address_choose(addrs) {
                 Ok(addr) => {
+                    // 每次解析到最终服务地址后重新判断UDP是否可通，再动态更新追加的stun地址
+                    nat_test.update_server_stun(Some(addr));
                     if addr != current_dev.connect_server {
                         let mut tmp = current_dev.clone();
                         tmp.connect_server = addr;
@@ -445,6 +465,7 @@ pub fn domain_request0(
                 }
                 Err(e) => {
                     log::error!("域名地址选择失败:{:?},domain={}", e, config.server_addr);
+                    nat_test.update_server_stun(None);
                 }
             }
         }

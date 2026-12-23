@@ -140,6 +140,11 @@ pub const fn is_ipv6_global(ipv6addr: &Ipv6Addr) -> bool {
 #[derive(Clone)]
 pub struct NatTest {
     stun_server: Vec<String>,
+    /// 由-s解析出的最终服务地址动态追加的stun服务器，随地址变化更新或移除
+    /// 第二项表示是否需要真正追加到stun列表(-e已配置相同地址时为false，避免重复)
+    dynamic_stun_server: Arc<Mutex<Option<(String, bool)>>>,
+    /// 上次已告警过的不可通地址，避免离线重连时每8秒重复打印同一警告
+    unreachable_stun_server: Arc<Mutex<Option<String>>>,
     info: Arc<Mutex<NatInfo>>,
     time: Arc<AtomicCell<Instant>>,
     udp_ports: Vec<u16>,
@@ -159,6 +164,7 @@ impl NatTest {
         tcp_port: u16,
         update_local_ipv4: bool,
         punch_model: PunchModel,
+        server_address: Option<SocketAddr>,
     ) -> NatTest {
         let ports = vec![0; udp_ports.len()];
         let nat_info = NatInfo::new(
@@ -183,8 +189,10 @@ impl NatTest {
         #[cfg(feature = "upnp")]
         upnp.add_tcp_port(tcp_port);
         let instant = Instant::now();
-        NatTest {
+        let nat_test = NatTest {
             stun_server,
+            dynamic_stun_server: Arc::new(Mutex::new(None)),
+            unreachable_stun_server: Arc::new(Mutex::new(None)),
             info,
             time: Arc::new(AtomicCell::new(
                 instant
@@ -196,7 +204,97 @@ impl NatTest {
             #[cfg(feature = "upnp")]
             upnp,
             update_local_ipv4,
+        };
+        nat_test.update_server_stun(server_address);
+        nat_test
+    }
+    /// 更新-s解析得到的最终服务地址对应的stun服务器。
+    /// 每次地址解析后都先判断UDP/STUN是否可通，可通才追加到stun列表末尾，不通则移除之前追加的地址。
+    pub fn update_server_stun(&self, addr: Option<SocketAddr>) {
+        let addr = match addr {
+            Some(addr) => {
+                let is_global_ipv4 = matches!(addr.ip(), IpAddr::V4(ip) if is_ipv4_global(&ip));
+                if is_global_ipv4 {
+                    Some(addr)
+                } else {
+                    // 本地回环、局域网、保留地址以及非公网IPv4都不作为stun服务器追加
+                    log::info!("服务端地址为本地或局域网地址，不追加stun: {}", addr);
+                    self.unreachable_stun_server.lock().take();
+                    let mut guard = self.dynamic_stun_server.lock();
+                    if let Some((old, _)) = guard.take() {
+                        log::info!("移除之前追加的stun地址: {}", old);
+                    }
+                    return;
+                }
+            }
+            None => None,
+        };
+        match addr {
+            Some(addr) => {
+                if stun::udp_stun_reachable(addr) {
+                    self.unreachable_stun_server.lock().take();
+                    let append = !self.base_contains_stun_addr(addr);
+                    let state = (addr.to_string(), append);
+                    let mut guard = self.dynamic_stun_server.lock();
+                    if guard.as_ref() != Some(&state) {
+                        if append {
+                            log::info!("追加服务端地址到stun列表: {}", addr);
+                        } else {
+                            log::info!("服务端地址已存在于stun列表，不重复追加: {}", addr);
+                        }
+                        *guard = Some(state);
+                    }
+                } else {
+                    let server = addr.to_string();
+                    let first_fail = {
+                        let mut warned = self.unreachable_stun_server.lock();
+                        if warned.as_deref() == Some(server.as_str()) {
+                            false
+                        } else {
+                            *warned = Some(server);
+                            true
+                        }
+                    };
+                    let mut guard = self.dynamic_stun_server.lock();
+                    let old = guard.take();
+                    if first_fail {
+                        if let Some((old, _)) = old {
+                            log::warn!("服务端地址UDP不可通 {}，移除之前追加的stun地址: {}", addr, old);
+                        } else {
+                            log::warn!("服务端地址UDP不可通 {}，不追加stun地址", addr);
+                        }
+                    }
+                }
+            }
+            None => {
+                self.unreachable_stun_server.lock().take();
+                let mut guard = self.dynamic_stun_server.lock();
+                if let Some((old, _)) = guard.take() {
+                    log::info!("移除之前追加的stun地址: {}", old);
+                }
+            }
         }
+    }
+    fn base_contains_stun_addr(&self, addr: SocketAddr) -> bool {
+        let target = addr.to_string();
+        self.stun_server.iter().any(|server| {
+            if server == &target {
+                return true;
+            }
+            // -e可能配置域名，-s解析得到IP，需要按实际解析地址比较避免重复
+            server
+                .to_socket_addrs()
+                .map_or(false, |mut addrs| addrs.any(|x| x == addr))
+        })
+    }
+    fn effective_stun_servers(&self) -> Vec<String> {
+        let mut list = self.stun_server.clone();
+        if let Some((dynamic, append)) = self.dynamic_stun_server.lock().clone() {
+            if append && !list.contains(&dynamic) {
+                list.push(dynamic);
+            }
+        }
+        list
     }
     pub fn can_update(&self) -> bool {
         let last = self.time.load();
@@ -291,6 +389,12 @@ impl NatTest {
             stun_server.truncate(5);
             log::info!("stun_server truncate {:?}", stun_server);
         }
+        // 动态追加的服务地址固定在末尾，避免被随机截断丢弃
+        if let Some((dynamic, append)) = self.dynamic_stun_server.lock().clone() {
+            if append && !stun_server.contains(&dynamic) {
+                stun_server.push(dynamic);
+            }
+        }
         let stun_result = stun::stun_test_nat(stun_server, default_interface);
         // 先刷新本地地址，避免 STUN 失败（如运营商 CGNAT）时 IPv6 永远停留在启动时的旧地址
         let mut guard = self.info.lock();
@@ -315,12 +419,16 @@ impl NatTest {
         }
     }
     pub fn send_data(&self) -> anyhow::Result<(Vec<u8>, SocketAddr)> {
-        let len = self.stun_server.len();
+        let stun_servers = self.effective_stun_servers();
+        let len = stun_servers.len();
+        if len == 0 {
+            return Err(anyhow!("stun服务器列表为空"));
+        }
         let stun_server = if len == 1 {
-            &self.stun_server[0]
+            &stun_servers[0]
         } else {
-            let index = rand::thread_rng().gen_range(0..self.stun_server.len());
-            &self.stun_server[index]
+            let index = rand::thread_rng().gen_range(0..len);
+            &stun_servers[index]
         };
         let addr = stun_server
             .to_socket_addrs()?
@@ -364,15 +472,18 @@ impl NatTest {
                     }
                 }
             };
-            'a: for stun_server in &self.stun_server {
-                for x in stun_server.to_socket_addrs()? {
-                    if source_addr.port() == x.port() {
-                        if let IpAddr::V4(ip) = x.ip() {
-                            if ip == source_ip {
-                                check_fail = false;
-                                break 'a;
-                            }
-                        };
+            'a: for stun_server in self.effective_stun_servers() {
+                // 某个stun地址解析失败时不能中断校验，否则会丢弃其他stun服务器的有效响应
+                if let Ok(addrs) = stun_server.to_socket_addrs() {
+                    for x in addrs {
+                        if source_addr.port() == x.port() {
+                            if let IpAddr::V4(ip) = x.ip() {
+                                if ip == source_ip {
+                                    check_fail = false;
+                                    break 'a;
+                                }
+                            };
+                        }
                     }
                 }
             }

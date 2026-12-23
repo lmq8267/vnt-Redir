@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::channel::punch::NatType;
 use crate::channel::socket::{bind_udp, LocalInterface};
@@ -186,6 +186,48 @@ fn test_nat_(
     Err(io::Error::new(io::ErrorKind::Other, "stun response err"))
 }
 
+/// 探测目标地址的UDP是否可作为STUN服务器使用。
+/// 只有收到对应事务的STUN Binding响应才认为可通，避免把不通或非STUN地址追加到stun列表。
+pub fn udp_stun_reachable(addr: SocketAddr) -> bool {
+    if !addr.is_ipv4() {
+        return false;
+    }
+    let udp = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(udp) => udp,
+        Err(e) => {
+            log::warn!("stun探测创建socket失败 {:?}: {:?}", addr, e);
+            return false;
+        }
+    };
+    if let Err(e) = udp.set_read_timeout(Some(Duration::from_millis(400))) {
+        log::warn!("stun探测设置超时失败 {:?}: {:?}", addr, e);
+        return false;
+    }
+    let request = send_stun_request();
+    let deadline = Instant::now() + Duration::from_millis(800);
+    loop {
+        if let Err(e) = udp.send_to(&request, addr) {
+            log::warn!("stun探测发送失败 {:?}: {:?}", addr, e);
+            return false;
+        }
+        let mut buf = [0u8; 1024];
+        match udp.recv_from(&mut buf) {
+            Ok((len, from)) => {
+                if from == addr
+                    && len >= 20
+                    && recv_stun_response(&buf[..len]).is_some()
+                {
+                    return true;
+                }
+            }
+            Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
 fn stun_addr(addr: stun_format::SocketAddr) -> SocketAddr {
     match addr {
         stun_format::SocketAddr::V4(ip, port) => {
@@ -213,6 +255,9 @@ pub fn send_stun_request() -> Vec<u8> {
 }
 
 pub fn recv_stun_response(buf: &[u8]) -> Option<SocketAddr> {
+    if buf.len() < 20 || buf[0] != 0x01 || buf[1] != 0x01 {
+        return None;
+    }
     let msg = stun_format::Msg::from(buf);
     if let Some(tid) = msg.tid() {
         if tid & TAG != TAG {
