@@ -385,9 +385,9 @@ impl<Device: DeviceWrite> ClientPacketHandler<Device> {
                     punch_packet.set_destination(source);
                     punch_packet.set_payload(&bytes)?;
                     self.client_cipher.encrypt_ipv4(&mut punch_packet)?;
-                    if self.punch_sender.send(true, source, peer_nat_info) {
-                        context.send_by_key(&punch_packet, route_key)?;
-                    }
+                    // 回复包必须始终发送，不能因为内部打洞线程队列投递结果而丢弃协商回复
+                    let _ = self.punch_sender.send(true, source, peer_nat_info);
+                    context.send_by_key(&punch_packet, route_key)?;
                 } else {
                     self.punch_sender.send(false, source, peer_nat_info);
                 }

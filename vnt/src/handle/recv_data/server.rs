@@ -28,7 +28,7 @@ use crate::handle::{registrar, BaseConfigInfo, ConnectStatus, CurrentDeviceInfo,
 use crate::nat::NatTest;
 use crate::proto::message::{DeviceList, HandshakeResponse, RegistrationResponse};
 use crate::protocol::body::ENCRYPTION_RESERVED;
-use crate::protocol::control_packet::ControlPacket;
+use crate::protocol::control_packet::{self, ControlPacket};
 use crate::protocol::error_packet::InErrorPacket;
 use crate::protocol::{ip_turn_packet, service_packet, NetPacket, Protocol, MAX_TTL};
 use crate::tun_tap_device::vnt_device::DeviceWrite;
@@ -237,6 +237,23 @@ impl<Call: VntCallback, Device: DeviceWrite> PacketHandler for ServerPacketHandl
 
             return Ok(());
         }
+        // 服务端地址回显响应不带加密上下文，且 TCP/WS 控制连接时 route_key.index() 不是 UDP 主端口索引，需按控制协议区分更新
+        if !net_packet.is_encrypt()
+            && net_packet.protocol() == Protocol::Control
+            && net_packet.transport_protocol() == control_packet::Protocol::AddrResponse.into()
+        {
+            if !current_device.is_server_addr(route_key.addr) {
+                log::warn!("忽略非服务端地址的未加密AddrResponse:{:?}", route_key.addr);
+                return Ok(());
+            }
+            let addr_packet = control_packet::AddrPacket::new(net_packet.payload())?;
+            let ip = addr_packet.ipv4();
+            let port = addr_packet.port();
+            if self.nat_test.update_addr(route_key.index(), ip, port) {
+                log::info!("服务端回显公网地址:{ip}:{port},index={}", route_key.index());
+            }
+            return Ok(());
+        }
         //服务端数据解密
         self.server_cipher.decrypt_ipv4(&mut net_packet)?;
         match net_packet.protocol() {
@@ -314,8 +331,13 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
                         .add_route_if_absent(virtual_gateway, route);
                     let public_ip = response.public_ip.into();
                     let public_port = response.public_port as u16;
-                    self.nat_test
-                        .update_addr(route_key.index(), public_ip, public_port);
+                    if route_key.protocol().is_udp() {
+                        self.nat_test
+                            .update_addr(route_key.index(), public_ip, public_port);
+                    } else {
+                        // TCP/WS 注册连接的端口不是主 UDP 端口，只记录公网 IP；UDP 端口由 AddrRequest 回显更新
+                        self.nat_test.update_public_ip(public_ip);
+                    }
                     if route_key.protocol().is_tcp() {
                         log::info!("更新公网tcp端口 {public_port}");
                         self.nat_test.update_tcp_port(public_port);

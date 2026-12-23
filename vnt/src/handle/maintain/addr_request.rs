@@ -7,6 +7,7 @@ use crate::channel::context::ChannelContext;
 use crate::channel::punch::NatType;
 use crate::handle::{BaseConfigInfo, CurrentDeviceInfo};
 use crate::nat::NatTest;
+use crate::protocol::{control_packet, NetPacket, Protocol, MAX_TTL};
 use crate::util::Scheduler;
 
 pub fn addr_request(
@@ -65,7 +66,28 @@ fn addr_request0(
     if current_dev.status.offline() {
         return Ok(());
     }
-    let (data, addr) = nat_test.send_data()?;
-    context.send_main_udp(index, &data, addr)?;
+    // STUN 无响应时仍继续向服务端探测，避免外网 STUN 被拦截时公网地址一直为空
+    match nat_test.send_data() {
+        Ok((data, addr)) => {
+            if let Err(e) = context.send_main_udp(index, &data, addr) {
+                log::warn!("发送stun请求失败:{:?}", e);
+            }
+        }
+        Err(e) => log::warn!("获取stun服务器地址失败:{:?}", e),
+    }
+    // 复用服务端已有的 Control AddrRequest/AddrResponse 回显当前主 UDP socket 的来源地址
+    if current_dev.connect_server.is_ipv4() {
+        let mut packet = NetPacket::new([0u8; 12])?;
+        packet.set_default_version();
+        packet.set_gateway_flag(true);
+        packet.set_protocol(Protocol::Control);
+        packet.set_transport_protocol(control_packet::Protocol::AddrRequest.into());
+        packet.set_source(current_dev.virtual_ip);
+        packet.set_destination(current_dev.virtual_gateway);
+        packet.first_set_ttl(MAX_TTL);
+        if let Err(e) = context.send_main_udp(index, packet.buffer(), current_dev.connect_server) {
+            log::warn!("发送服务端地址探测失败:{:?}", e);
+        }
+    }
     Ok(())
 }

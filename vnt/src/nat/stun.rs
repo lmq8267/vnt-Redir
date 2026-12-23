@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::channel::punch::NatType;
@@ -87,7 +87,17 @@ pub fn stun_test_nat0(
 }
 
 fn test_nat(udp: &UdpSocket, stun_server: &String) -> io::Result<HashSet<SocketAddr>> {
-    udp.connect(stun_server)?;
+    // 这里使用的是IPv4 socket，显式选择IPv4解析结果，避免双栈环境解析顺序导致连接失败
+    let stun_addr = stun_server
+        .to_socket_addrs()?
+        .find(|addr| addr.is_ipv4())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("stun {} 没有可用的ipv4地址", stun_server),
+            )
+        })?;
+    udp.connect(stun_addr)?;
     let tid = rand::thread_rng().next_u64() as u128;
     let mut addr = HashSet::new();
     let (mapped_addr1, changed_addr1) = test_nat_(&udp, stun_server, true, true, tid)?;
@@ -95,7 +105,7 @@ fn test_nat(udp: &UdpSocket, stun_server: &String) -> io::Result<HashSet<SocketA
         addr.insert(mapped_addr1);
     }
     if let Some(changed_addr1) = changed_addr1 {
-        if udp.connect(changed_addr1).is_ok() {
+        if changed_addr1.is_ipv4() && udp.connect(changed_addr1).is_ok() {
             match test_nat_(&udp, stun_server, false, false, tid + 1) {
                 Ok((mapped_addr2, _)) => {
                     if mapped_addr2.is_ipv4() {

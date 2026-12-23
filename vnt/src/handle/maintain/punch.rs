@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::ops::{Div, Mul};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -24,10 +24,10 @@ use crate::util::Scheduler;
 
 #[derive(Clone)]
 pub struct PunchSender {
-    sender_self: SyncSender<(Ipv4Addr, NatInfo)>,
-    sender_peer: SyncSender<(Ipv4Addr, NatInfo)>,
-    sender_cone_self: SyncSender<(Ipv4Addr, NatInfo)>,
-    sender_cone_peer: SyncSender<(Ipv4Addr, NatInfo)>,
+    sender_self: Sender<(Ipv4Addr, NatInfo)>,
+    sender_peer: Sender<(Ipv4Addr, NatInfo)>,
+    sender_cone_self: Sender<(Ipv4Addr, NatInfo)>,
+    sender_cone_peer: Sender<(Ipv4Addr, NatInfo)>,
 }
 
 impl PunchSender {
@@ -54,7 +54,7 @@ impl PunchSender {
                 }
             }
         };
-        sender.try_send((ip, info)).is_ok()
+        sender.send((ip, info)).is_ok()
     }
 }
 
@@ -66,10 +66,11 @@ pub struct PunchReceiver {
 }
 
 pub fn punch_channel() -> (PunchSender, PunchReceiver) {
-    let (sender_self, receiver_self) = sync_channel(0);
-    let (sender_peer, receiver_peer) = sync_channel(0);
-    let (sender_cone_peer, receiver_cone_peer) = sync_channel(0);
-    let (sender_cone_self, receiver_cone_self) = sync_channel(0);
+    // 使用无界队列，避免接收线程处理打洞时丢失协商消息，也避免发送方(含收包主线程)被阻塞
+    let (sender_self, receiver_self) = channel();
+    let (sender_peer, receiver_peer) = channel();
+    let (sender_cone_peer, receiver_cone_peer) = channel();
+    let (sender_cone_self, receiver_cone_self) = channel();
     (
         PunchSender {
             sender_self,
@@ -231,14 +232,16 @@ fn punch0(
     total_count: usize,
 ) -> anyhow::Result<()> {
     let nat_info = nat_test.nat_info();
-    if total_count < 10
-        && (nat_info.public_ips.is_empty()
-            || nat_info.public_ports.is_empty()
-            || nat_info.public_ports[0] == 0
-            || nat_info.public_ports.iter().filter(|&&v| v == 0).count()
-                > nat_info.public_ports.len() / 2)
-    {
-        log::info!("未获取到公网地址，暂时放弃打洞,第{}轮", total_count);
+    let can_ipv4 = nat_info.punch_model.use_ipv4()
+        && !nat_info.public_ips.is_empty()
+        && !nat_info.public_ports.is_empty()
+        && nat_info.public_ports[0] != 0
+        && nat_info.public_ports.iter().filter(|&&v| v == 0).count()
+            <= nat_info.public_ports.len() / 2;
+    // 没有公网IPv4时不能直接跳过打洞协商：走中继协商才能让双方获知可用IPv6地址
+    let can_ipv6 = nat_info.punch_model.use_ipv6() && nat_info.ipv6.is_some();
+    if total_count < 10 && !can_ipv4 && !can_ipv6 {
+        log::info!("未获取到可用公网地址，暂时放弃打洞,第{}轮", total_count);
         return Ok(());
     }
     let current_ip = current_device.virtual_ip;

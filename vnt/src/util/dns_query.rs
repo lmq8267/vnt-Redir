@@ -14,6 +14,9 @@ thread_local! {
     static HISTORY: RefCell<HashMap<SocketAddr,usize>> = RefCell::new(HashMap::new());
 }
 
+// 短链重定向请求的超时限制：网络慢时 3 秒不够，同时需避免连接/读写沿用 60 秒默认值阻塞重连线程
+const REDIRECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// 保留一个地址使用记录，使用过的地址后续不再选中，直到地址全使用过
 pub fn address_choose(addrs: Vec<SocketAddr>) -> anyhow::Result<SocketAddr> {
     HISTORY.with(|history| {
@@ -89,14 +92,22 @@ pub fn dns_query_all(
         Err(_) => {
             // 重定向判断 http:
             let current_domain_lower = current_domain.to_lowercase();
-            let redirect_domain = current_domain_lower
-                .strip_prefix("http:")
-                .or_else(|| current_domain_lower.strip_prefix("https:"))
-                .map(|v| v.to_string());
+            // 重定向判断 http:/https:，同时兼容 http:// 和 http:host/path 两种写法；保留路径大小写
+            let redirect_url = if current_domain_lower.starts_with("https://") {
+                Some(current_domain.clone())
+            } else if current_domain_lower.starts_with("http://") {
+                Some(current_domain.clone())
+            } else if current_domain_lower.starts_with("https:") {
+                Some(format!("https://{}", &current_domain["https:".len()..]))
+            } else if current_domain_lower.starts_with("http:") {
+                Some(format!("http://{}", &current_domain["http:".len()..]))
+            } else {
+                None
+            };
 
             // 执行重定向检查
-            if let Some(stripped) = redirect_domain {
-                if let Some(redirected_url) = check_for_redirect(&stripped)? {
+            if let Some(url) = redirect_url {
+                if let Some(redirected_url) = check_for_redirect(&url)? {
                     // 去掉 URL 开头的协议部分
                     let final_domain = remove_http_prefix(&redirected_url);
                     println!("Server Address: {}", final_domain);
@@ -109,6 +120,8 @@ pub fn dns_query_all(
                         // 如果不是 IP 和端口格式，则更新为重定向地址
                         current_domain = final_domain;
                     }
+                } else {
+                    return Err(anyhow::anyhow!("重定向地址未返回有效服务端地址 {:?}", url));
                 }
             }
             let txt_domain = current_domain
@@ -152,8 +165,8 @@ pub fn dns_query_all(
                 let end_index = current_domain
                     .rfind(':')
                     .with_context(|| format!("{:?} not port", current_domain))?;
-                let host = &domain[..end_index];
-                let port = u16::from_str(&domain[end_index + 1..])
+                let host = &current_domain[..end_index];
+                let port = u16::from_str(&current_domain[end_index + 1..])
                     .with_context(|| format!("{:?} not port", current_domain))?;
                 let th1 = {
                     let host = host.to_string();
@@ -249,8 +262,11 @@ fn check_for_redirect(domain: &String) -> anyhow::Result<Option<String>> {
         let uri = match Uri::try_from(url.as_str()) {
             Ok(u) => u,
             Err(e) => {
-                println!("解析地址失败: {}", e);
-                return Ok(last_redirect_url);
+                if let Some(last) = last_redirect_url {
+                    // println!("解析重定向目标失败 {:?}: {}，使用上一次结果", url, e);
+                    return Ok(Some(last));
+                }
+                return Err(anyhow::anyhow!("解析地址失败 {:?}: {}", url, e));
             }
         };
 
@@ -258,7 +274,10 @@ fn check_for_redirect(domain: &String) -> anyhow::Result<Option<String>> {
 
         // 发送 HTTP 请求
         let response = match Request::new(&uri)
-            .timeout(Duration::from_secs(3))
+            .connect_timeout(Some(REDIRECT_REQUEST_TIMEOUT))
+            .read_timeout(Some(REDIRECT_REQUEST_TIMEOUT))
+            .write_timeout(Some(REDIRECT_REQUEST_TIMEOUT))
+            .timeout(REDIRECT_REQUEST_TIMEOUT)
             .redirect_policy(RedirectPolicy::Limit(0))
             .send(&mut response_body)
         {
@@ -267,7 +286,11 @@ fn check_for_redirect(domain: &String) -> anyhow::Result<Option<String>> {
                 resp
             }
             Err(e) => {
-                return Ok(last_redirect_url);
+                if let Some(last) = last_redirect_url {
+                    // println!("重定向目标请求失败 {:?}: {}，使用上一次结果", url, e);
+                    return Ok(Some(last));
+                }
+                return Err(anyhow::anyhow!("HTTP请求失败 {:?}: {}", url, e));
             }
         };
 
@@ -276,13 +299,19 @@ fn check_for_redirect(domain: &String) -> anyhow::Result<Option<String>> {
         println!("Response Body: {}", cleaned_body);
         // 处理 3XX 重定向
         if response.status_code().is_redirect() {
-            if let Some(location) = response.headers().get("Location") {
-                url = location.to_string().trim_end_matches('/').to_string();
-                last_redirect_url = Some(url.clone()); // 更新最后的重定向地址
+            let location = response
+                .headers()
+                .get("Location")
+                .or_else(|| response.headers().get("location"))
+                .map(|v| v.to_string());
+            if let Some(location) = location {
+                let next_url = resolve_redirect_url(&url, location.trim());
+                last_redirect_url = Some(next_url.clone());
+                url = next_url;
                 println!("Location: {}", url);
                 continue;
             } else {
-                return Ok(last_redirect_url);
+                return Err(anyhow::anyhow!("重定向响应缺少Location {:?}", url));
             }
         }
         // 处理 200 响应
@@ -300,14 +329,56 @@ fn check_for_redirect(domain: &String) -> anyhow::Result<Option<String>> {
     }
 }
 
+fn resolve_redirect_url(base: &str, location: &str) -> String {
+    let location = location.trim();
+    let location_lower = location.to_ascii_lowercase();
+    if location_lower.starts_with("http://") || location_lower.starts_with("https://") {
+        return location.to_string();
+    }
+    if let Some(rest) = location.strip_prefix("//") {
+        let scheme = if base.to_ascii_lowercase().starts_with("https://") {
+            "https:"
+        } else {
+            "http:"
+        };
+        return format!("{}//{}", scheme, rest);
+    }
+    // 解析 base 的 scheme://authority 前缀
+    if let Some(scheme_end) = base.find("://").map(|i| i + 3) {
+        let origin_end = base[scheme_end..]
+            .find('/')
+            .map(|i| scheme_end + i)
+            .unwrap_or(base.len());
+        let origin = &base[..origin_end];
+        if location.starts_with('/') {
+            return format!("{}{}", origin, location);
+        }
+        let base_path = &base[origin_end..];
+        let path_dir = base_path
+            .rfind('/')
+            .map(|i| &base_path[..=i])
+            .unwrap_or("/");
+        return format!("{}{}{}", origin, path_dir, location);
+    }
+    location.to_string()
+}
+
 /// 去掉 http:// 或 https:// 前缀
 fn remove_http_prefix(url: &str) -> String {
-    let url = url
-        .trim_start_matches("http://")
-        .trim_start_matches("https://");
-    let url = url.trim_end_matches('/');
-
-    url.to_string()
+    let url = if url
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        &url[7..]
+    } else if url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        &url[8..]
+    } else {
+        url
+    };
+    url.trim_end_matches('/').to_string()
 }
 
 fn query<'a>(

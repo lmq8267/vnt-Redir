@@ -121,28 +121,31 @@ impl Config {
         if name.is_empty() || name.len() > 128 {
             return Err(anyhow!("name too long"));
         }
-        let mut server_address_str = server_address_str.to_lowercase();
+        let mut server_address_str = server_address_str;
+        let server_address_lower = server_address_str.to_lowercase();
         let mut _query_dns = true;
         let mut protocol = ConnectProtocol::UDP;
-        if server_address_str.starts_with("ws://") {
+        if server_address_lower.starts_with("ws://") {
             #[cfg(not(feature = "ws"))]
             Err(anyhow!("Ws not supported"))?;
             protocol = ConnectProtocol::WS;
             _query_dns = false;
+            server_address_str = format!("ws://{}", &server_address_str["ws://".len()..]);
         }
-        if server_address_str.starts_with("wss://") {
+        if server_address_lower.starts_with("wss://") {
             #[cfg(not(feature = "wss"))]
             Err(anyhow!("Wss not supported"))?;
             protocol = ConnectProtocol::WSS;
             _query_dns = false;
+            server_address_str = format!("wss://{}", &server_address_str["wss://".len()..]);
         }
 
         let mut server_address = "0.0.0.0:0".parse().unwrap();
         if _query_dns {
-            if let Some(s) = server_address_str.strip_prefix("udp://") {
-                server_address_str = s.to_string();
-            } else if let Some(s) = server_address_str.strip_prefix("tcp://") {
-                server_address_str = s.to_string();
+            if server_address_lower.starts_with("udp://") {
+                server_address_str = server_address_str["udp://".len()..].to_string();
+            } else if server_address_lower.starts_with("tcp://") {
+                server_address_str = server_address_str["tcp://".len()..].to_string();
                 protocol = ConnectProtocol::TCP;
             }
             let address_result = dns_query_all(

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_utils::atomic::AtomicCell;
+use network_interface::NetworkInterfaceConfig;
 use parking_lot::Mutex;
 use rand::prelude::SliceRandom;
 use rand::Rng;
@@ -38,26 +39,55 @@ pub fn local_ipv4() -> Option<Ipv4Addr> {
 }
 
 pub fn local_ipv6_() -> io::Result<Ipv6Addr> {
-    let socket = UdpSocket::bind("[::]:0")?;
-    socket.connect("[2001:4860:4860:0000:0000:0000:0000:8888]:80")?;
-    let addr = socket.local_addr()?;
-    match addr.ip() {
-        IpAddr::V4(_) => Ok(Ipv6Addr::UNSPECIFIED),
-        IpAddr::V6(ip) => Ok(ip),
+    // 使用多个探测目标，避免单一境外地址在国内网络不可路由时误判为没有 IPv6
+    let mut last_err = None;
+    for addr in [
+        "[2400:3200::1]:80",
+        "[2402:4e00::]:80",
+        "[2606:4700:4700::1111]:80",
+        "[2001:4860:4860::8888]:80",
+    ] {
+        let socket = match UdpSocket::bind("[::]:0") {
+            Ok(socket) => socket,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        match socket.connect(addr) {
+            Ok(()) => {
+                let local = socket.local_addr()?;
+                return match local.ip() {
+                    IpAddr::V4(_) => Ok(Ipv6Addr::UNSPECIFIED),
+                    IpAddr::V6(ip) => Ok(ip),
+                };
+            }
+            Err(e) => last_err = Some(e),
+        }
     }
+    Err(last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::NotFound)))
 }
 
 pub fn local_ipv6() -> Option<Ipv6Addr> {
-    match local_ipv6_() {
-        Ok(ipv6) => {
-            if is_ipv6_global(&ipv6) {
-                return Some(ipv6);
-            }
-        }
-        Err(e) => {
-            log::warn!("获取ipv6失败：{:?}", e);
+    // 先按路由选出口地址
+    if let Ok(ipv6) = local_ipv6_() {
+        if is_ipv6_global(&ipv6) {
+            return Some(ipv6);
         }
     }
+    // 路由探测失败时再枚举网卡兜底；没有 IPv6 的设备返回 None，由上层跳过 IPv6 打洞，不能报错退出
+    if let Ok(interfaces) = network_interface::NetworkInterface::show() {
+        for iface in interfaces {
+            for addr in &iface.addr {
+                if let IpAddr::V6(ipv6) = addr.ip() {
+                    if is_ipv6_global(&ipv6) {
+                        return Some(ipv6);
+                    }
+                }
+            }
+        }
+    }
+    log::info!("未获取到可用的公网ipv6地址，将仅使用ipv4或跳过ipv6打洞");
     None
 }
 
@@ -241,6 +271,10 @@ impl NatTest {
         let mut guard = self.info.lock();
         guard.update_addr(index, ip, port)
     }
+    pub fn update_public_ip(&self, ip: Ipv4Addr) -> bool {
+        let mut guard = self.info.lock();
+        guard.update_public_ip(ip)
+    }
     pub fn update_tcp_port(&self, port: u16) {
         let mut guard = self.info.lock();
         guard.update_tcp_port(port)
@@ -257,20 +291,20 @@ impl NatTest {
             stun_server.truncate(5);
             log::info!("stun_server truncate {:?}", stun_server);
         }
-        let (nat_type, public_ips, port_range) =
-            stun::stun_test_nat(stun_server, default_interface)?;
-        if public_ips.is_empty() {
-            Err(anyhow!("public_ips.is_empty"))?
-        }
+        let stun_result = stun::stun_test_nat(stun_server, default_interface);
+        // 先刷新本地地址，避免 STUN 失败（如运营商 CGNAT）时 IPv6 永远停留在启动时的旧地址
         let mut guard = self.info.lock();
-        guard.nat_type = nat_type;
-        guard.public_ips = public_ips;
-        guard.public_port_range = port_range;
         if local_ipv4.is_some() {
             guard.local_ipv4 = local_ipv4;
         }
         guard.ipv6 = ipv6;
-
+        let (nat_type, public_ips, port_range) = stun_result?;
+        if public_ips.is_empty() {
+            Err(anyhow!("public_ips.is_empty"))?
+        }
+        guard.nat_type = nat_type;
+        guard.public_ips = public_ips;
+        guard.public_port_range = port_range;
         Ok(guard.clone())
     }
     #[cfg(feature = "upnp")]
@@ -290,8 +324,9 @@ impl NatTest {
         };
         let addr = stun_server
             .to_socket_addrs()?
-            .next()
-            .with_context(|| format!("stun error {:?}", stun_server))?;
+            // 主socket的STUN探测通过IPv4通道发出，必须过滤IPv4地址，避免DNS优先返回IPv6导致发送失败
+            .find(|addr| addr.is_ipv4())
+            .with_context(|| format!("stun error {:?}, no ipv4 address", stun_server))?;
         Ok((stun::send_stun_request(), addr))
     }
     pub fn recv_data(

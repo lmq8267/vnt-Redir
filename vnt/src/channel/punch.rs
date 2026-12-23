@@ -201,14 +201,20 @@ impl NatInfo {
                 *public_port = port;
             }
         }
-        if is_ipv4_global(&ip) {
-            if !self.public_ips.contains(&ip) {
-                self.public_ips.push(ip);
-                updated = true;
-                log::info!("ip变化={},{:?}", ip, self.public_ips)
-            }
+        if self.update_public_ip(ip) {
+            updated = true;
         }
         updated
+    }
+    /// 只记录公网 IPv4，不更新 UDP 外部端口；TCP/WS 注册连接观察到的端口不能当作主 UDP 端口的映射
+    pub fn update_public_ip(&mut self, ip: Ipv4Addr) -> bool {
+        if is_ipv4_global(&ip) && !self.public_ips.contains(&ip) {
+            self.public_ips.push(ip);
+            log::info!("ip变化={},{:?}", ip, self.public_ips);
+            true
+        } else {
+            false
+        }
     }
     pub fn update_tcp_port(&mut self, port: u16) {
         self.public_tcp_port = port;
